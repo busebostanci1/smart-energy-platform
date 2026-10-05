@@ -1,9 +1,12 @@
 """
-MQTT -> Kafka gateway (v1: basit surum).
+MQTT -> Kafka gateway (v2: kalici oturum).
 
 MQTT'de smartmeters/+/data adresine abone olur,
 gelen her mesaji Kafka'daki meter-data topic'ine yazar.
 Kafka mesaj anahtari: meter_id (ayni sayacin mesajlari ayni partition'a gitsin).
+
+Kalici oturum: sabit client_id + clean_session=False + QoS 1.
+Gateway kapaliyken gelen mesajlari broker biriktirir, gateway donunce teslim eder.
 """
 import json
 
@@ -14,6 +17,7 @@ MQTT_HOST = "localhost"
 MQTT_PORT = 1883
 MQTT_TOPIC = "smartmeters/+/data"   # MQTT'den OKUR
 MQTT_QOS = 1
+MQTT_CLIENT_ID = "meter-gateway"    # SABIT olmali: broker bizi bu isimle taniyor
 
 KAFKA_BOOTSTRAP = "localhost:9092"
 KAFKA_TOPIC = "meter-data"          # Kafka'ya YAZAR
@@ -30,7 +34,7 @@ def on_delivery(err, msg):
 
 def on_connect(client, userdata, flags, reason_code, properties):
     """MQTT'ye baglaninca (ve her yeniden baglanista) calisir."""
-    print(f"MQTT'ye baglandi ({reason_code}), abone olunuyor: {MQTT_TOPIC}")
+    print(f"MQTT'ye baglandi ({reason_code}), session_present={flags.session_present}")
     client.subscribe(MQTT_TOPIC, qos=MQTT_QOS)
 
 
@@ -51,7 +55,11 @@ def on_message(client, userdata, msg):
 
 
 def main():
-    client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="meter-gateway")
+    client = mqtt.Client(
+        mqtt.CallbackAPIVersion.VERSION2,
+        client_id=MQTT_CLIENT_ID,
+        clean_session=False,                # oturumumu silme: ben yokken biriktir
+    )
     client.on_connect = on_connect
     client.on_message = on_message
     client.connect(MQTT_HOST, MQTT_PORT)

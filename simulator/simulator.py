@@ -28,16 +28,18 @@ def main():
     print(f"{len(meters)} sayac baslatildi, {MQTT_HOST}:{MQTT_PORT} adresine yayin. Durdurmak icin Ctrl+C")
 
     # 2) Dongude yayinla
+    total = 0
     try:
         while True:
             for meter in meters:
                 reading = meter.read(interval_s=INTERVAL_S)
                 topic = f"smartmeters/{meter.meter_id}/data"
                 client.publish(topic, json.dumps(reading), qos=MQTT_QOS)
-            print(f"{len(meters)} okuma yayinlandi")
+            total += len(meters)
+            print(f"{total} okuma yayinlandi")
             time.sleep(INTERVAL_S)
     except KeyboardInterrupt:
-        print("Simulator durduruldu.")
+        print(f"Simulator durduruldu. Toplam {total} okuma yayinlandi.")
     finally:
         # 3) Temizce kapat
         client.disconnect()
