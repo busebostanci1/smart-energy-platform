@@ -1,12 +1,12 @@
 """
-MQTT -> Kafka gateway (v2: kalici oturum).
+MQTT -> Kafka gateway (v3: kalici oturum + bozuk mesaj korumasi).
 
 MQTT'de smartmeters/+/data adresine abone olur,
 gelen her mesaji Kafka'daki meter-data topic'ine yazar.
 Kafka mesaj anahtari: meter_id (ayni sayacin mesajlari ayni partition'a gitsin).
 
 Kalici oturum: sabit client_id + clean_session=False + QoS 1.
-Gateway kapaliyken gelen mesajlari broker biriktirir, gateway donunce teslim eder.
+Bozuk mesajlar atlanir ve sayilir; gateway'i dusurmez (poison message korumasi).
 """
 import json
 
@@ -23,7 +23,8 @@ KAFKA_BOOTSTRAP = "localhost:9092"
 KAFKA_TOPIC = "meter-data"          # Kafka'ya YAZAR
 
 producer = Producer({"bootstrap.servers": KAFKA_BOOTSTRAP})
-forwarded = 0   # aktarilan mesaj sayaci
+forwarded = 0   # Kafka'ya aktarilan mesaj sayaci
+skipped = 0     # bozuk oldugu icin atlanan mesaj sayaci
 
 
 def on_delivery(err, msg):
@@ -40,11 +41,22 @@ def on_connect(client, userdata, flags, reason_code, properties):
 
 def on_message(client, userdata, msg):
     """MQTT'den her mesaj geldiginde calisir: kapi zili."""
-    global forwarded
-    reading = json.loads(msg.payload)       # anahtari almak icin JSON'u ac
+    global forwarded, skipped
+
+    # 1) Dogrula: mesaj JSON mu, icinde meter_id var mi?
+    try:
+        reading = json.loads(msg.payload)
+        key = reading["meter_id"]
+    except (ValueError, TypeError, KeyError) as err:
+        skipped += 1
+        print(f"ATLANDI: topic={msg.topic} payload={msg.payload[:80]!r} "
+              f"hata={type(err).__name__}: {err}")
+        return   # normal donus -> paho onay (PUBACK) gonderir -> broker mesaji siler
+
+    # 2) Kafka'ya aktar
     producer.produce(
         KAFKA_TOPIC,
-        key=reading["meter_id"],
+        key=key,
         value=msg.payload,                  # mesaji oldugu gibi aktar
         on_delivery=on_delivery,
     )
@@ -72,7 +84,7 @@ def main():
     finally:
         client.disconnect()
         producer.flush(10)                  # yolda kalan mesajlari Kafka'ya teslim et
-        print(f"Toplam {forwarded} mesaj aktarildi.")
+        print(f"Toplam {forwarded} mesaj aktarildi, {skipped} bozuk mesaj atlandi.")
 
 
 if __name__ == "__main__":
