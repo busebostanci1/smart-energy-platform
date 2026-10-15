@@ -21,10 +21,13 @@ def daily_load_factor(hour: float) -> float:
 
 
 class SmartMeter:
-    def __init__(self, meter_id: str):
+    def __init__(self, meter_id: str, energy_kwh: float = None):
         self.meter_id = meter_id
         self.peak_kw = random.uniform(2.0, 5.0)           # evin buyuklugu
-        self.energy_kwh = random.uniform(1000.0, 20000.0) # baslangic endeksi
+        # Kayitli endeks verildiyse kaldigi yerden devam et, yoksa rastgele basla
+        if energy_kwh is None:
+            energy_kwh = random.uniform(1000.0, 20000.0)
+        self.energy_kwh = energy_kwh                      # kumulatif endeks (kWh)
         self.voltage = NOMINAL_VOLTAGE + random.uniform(-3.0, 3.0)
         self.power_kw = self._target_power()              # baslangic gucu
 

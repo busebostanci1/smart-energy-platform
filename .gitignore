@@ -5,3 +5,5 @@ __pycache__/
 .vscode/
 .idea/
 *.log
+simulator/meter_state.json
+simulator/meter_state.json.tmp

@@ -2,8 +2,13 @@
 Birden fazla sayaci ayni anda calistiran ana program.
 
 Okumalari MQTT broker'a yayinlar: smartmeters/<meter_id>/data
+
+Sayaclarin endeksleri meter_state.json dosyasina kaydedilir (her 30 sn'de ve
+kapanirken). Simulator yeniden acilinca sayaclar KALDIKLARI YERDEN devam eder;
+gercek sayaclar gibi endeksleri rastgele bir sayiya ziplamaz.
 """
 import json
+import os
 import time
 
 import paho.mqtt.client as mqtt
@@ -16,9 +21,38 @@ MQTT_HOST = "localhost" # broker adresi
 MQTT_PORT = 1883        # MQTT varsayilan portu
 MQTT_QOS = 1            # en az bir kez teslim
 
+STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "meter_state.json")
+SAVE_EVERY_S = 30       # ara kayit (checkpoint) sikligi
+
+
+def load_state():
+    """Kayitli endeksleri okur: {"METER-001": 12345.678, ...}. Dosya yoksa bos dondurur."""
+    try:
+        with open(STATE_FILE, encoding="utf-8") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (ValueError, OSError) as e:
+        print(f"UYARI: durum dosyasi okunamadi ({e!r}). Sayaclar yeni endeksle baslayacak.")
+        return {}
+
+
+def save_state(meters):
+    """Endeksleri once gecici dosyaya yazar, sonra tek hamlede yerine koyar.
+    Boylece yazma sirasinda cokersek yarim yazilmis bir dosya kalmaz."""
+    state = {m.meter_id: m.energy_kwh for m in meters}
+    tmp_file = STATE_FILE + ".tmp"
+    with open(tmp_file, "w", encoding="utf-8") as f:
+        json.dump(state, f, indent=2)
+    os.replace(tmp_file, STATE_FILE)
+
 
 def main():
-    meters = [SmartMeter(f"METER-{i:03d}") for i in range(1, METER_COUNT + 1)]
+    state = load_state()
+    meters = [SmartMeter(f"METER-{i:03d}", state.get(f"METER-{i:03d}"))
+              for i in range(1, METER_COUNT + 1)]
+    restored = sum(1 for m in meters if m.meter_id in state)
+    print(f"{restored}/{len(meters)} sayac kayitli endeksinden devam ediyor.")
 
     # 1) Broker'a baglan
     client = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="meter-simulator")
@@ -29,6 +63,7 @@ def main():
 
     # 2) Dongude yayinla
     total = 0
+    last_save = time.monotonic()
     try:
         while True:
             for meter in meters:
@@ -37,11 +72,19 @@ def main():
                 client.publish(topic, json.dumps(reading), qos=MQTT_QOS)
             total += len(meters)
             print(f"{total} okuma yayinlandi")
+
+            # Ara kayit: 30 sn'de bir endeksleri diske yaz
+            if time.monotonic() - last_save >= SAVE_EVERY_S:
+                save_state(meters)
+                last_save = time.monotonic()
+
             time.sleep(INTERVAL_S)
     except KeyboardInterrupt:
         print(f"Simulator durduruldu. Toplam {total} okuma yayinlandi.")
     finally:
-        # 3) Temizce kapat
+        # 3) Temizce kapat: once endeksleri kaydet, sonra baglantiyi kapat
+        save_state(meters)
+        print(f"Endeksler kaydedildi: {STATE_FILE}")
         client.disconnect()
         client.loop_stop()
 
