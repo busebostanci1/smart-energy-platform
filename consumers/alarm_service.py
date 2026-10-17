@@ -1,19 +1,26 @@
 """
-Alarm servisi v2: Kafka'daki okumalari izler, voltaj sinir disindaysa alarmi
-PostgreSQL'deki alarms tablosuna yazar (ve ekrana basar).
+Alarm servisi v3: Kafka'daki okumalari izler; voltaj sinir disina cikinca alarm
+OLAYLARINI PostgreSQL'deki alarms tablosuna yazar:
+
+    START     ariza basladi (ilk tehlikeli okuma)
+    REMINDER  ariza hala suruyor (her REMIND_EVERY_S saniyede bir hatirlatma)
+    END       ariza bitti (sayac normale dondu)
+
+Boylece 1 saatlik bir ariza 1800 satir degil; 1 START + ~59 REMINDER + 1 END olur.
+Zamanlar okumanin kendi timestamp'ine gore hesaplanir (servisin saatine gore degil).
 
 Kitap ve ayrac: db_writer ile AYNI kitabi okur ama kendi ekibi ("alarm") ve
-kendi ayraci vardir. Biri yavaslasa digeri etkilenmez.
+kendi ayraci vardir. Kural: ONCE olayi tabloya yaz, SONRA ayraci koy.
 
-Kural (db_writer ile ayni): ONCE alarmi tabloya yaz, SONRA ayraci koy.
-Tersi olursa: ayrac ilerler, alarm yazilamadan cokeriz -> alarm sessizce kaybolur.
-Ayni alarm tekrar gelirse ON CONFLICT (meter_id, timestamp, alarm_type) onu atlar.
+Bilinen sinir (v3): Acik alarmlar sadece BELLEKTE tutuluyor. Servis ariza
+ortasinda kapanirsa bu bilgi kaybolur. (Bir sonraki chaos testinin konusu.)
 
 Sinirlar (EN 50160): 230 V +/- %10 -> 207 V alti LOW_VOLTAGE, 253 V ustu HIGH_VOLTAGE.
 """
 import json
 import os
 import time
+from datetime import datetime
 
 import psycopg
 from confluent_kafka import Consumer
@@ -27,13 +34,16 @@ DB_DSN = ("host=localhost port=5432 dbname=smart_energy user=energy_app password
 
 VOLTAGE_LOW = 207.0    # bunun altinda: LOW_VOLTAGE
 VOLTAGE_HIGH = 253.0   # bunun ustunde: HIGH_VOLTAGE
+THRESHOLDS = {"LOW_VOLTAGE": VOLTAGE_LOW, "HIGH_VOLTAGE": VOLTAGE_HIGH}
+
+REMIND_EVERY_S = 60    # ariza surerken kac saniyede bir hatirlatma yazilsin
 
 RETRY_START_S = 1      # ilk bekleme
 RETRY_MAX_S = 30       # bekleme en fazla bu kadar uzar
 
-INSERT_ALARM_SQL = """
-    INSERT INTO alarms (meter_id, timestamp, alarm_type, value, threshold)
-    VALUES (%(meter_id)s, %(timestamp)s, %(alarm_type)s, %(value)s, %(threshold)s)
+INSERT_EVENT_SQL = """
+    INSERT INTO alarms (meter_id, timestamp, alarm_type, value, threshold, event)
+    VALUES (%(meter_id)s, %(timestamp)s, %(alarm_type)s, %(value)s, %(threshold)s, %(event)s)
     ON CONFLICT (meter_id, timestamp, alarm_type) DO NOTHING
 """
 
@@ -44,18 +54,37 @@ def parse(value):
     return {
         "meter_id": reading["meter_id"],
         "timestamp": reading["timestamp"],
+        "time": datetime.fromisoformat(reading["timestamp"]),
         "voltage": float(reading["voltage"]),
     }
 
 
 def check_voltage(reading):
-    """Alarm varsa (alarm_tipi, deger, esik) dondurur, yoksa None."""
+    """Tehlike varsa alarm tipini ('LOW_VOLTAGE'/'HIGH_VOLTAGE'), yoksa None dondurur."""
     v = reading["voltage"]
     if v < VOLTAGE_LOW:
-        return ("LOW_VOLTAGE", v, VOLTAGE_LOW)
+        return "LOW_VOLTAGE"
     if v > VOLTAGE_HIGH:
-        return ("HIGH_VOLTAGE", v, VOLTAGE_HIGH)
+        return "HIGH_VOLTAGE"
     return None
+
+
+def decide_event(reading, open_alarm):
+    """Bu okuma icin yazilacak olayi belirler. (olay, alarm_tipi) ya da None.
+
+    open_alarm: bu sayacin acik alarmi {"type", "started", "last_notice"} ya da None.
+    """
+    danger = check_voltage(reading)
+    if danger:
+        if open_alarm is None or open_alarm["type"] != danger:
+            return ("START", danger)                      # yeni ariza
+        elapsed = (reading["time"] - open_alarm["last_notice"]).total_seconds()
+        if elapsed >= REMIND_EVERY_S:
+            return ("REMINDER", danger)                   # hala suruyor
+        return None                                       # zaten biliniyor, sessiz kal
+    if open_alarm is not None:
+        return ("END", open_alarm["type"])                # normale dondu
+    return None                                           # normal ve alarm yok
 
 
 class Database:
@@ -65,8 +94,8 @@ class Database:
         self.dsn = dsn
         self.conn = None
 
-    def insert_alarm(self, alarm):
-        """Alarmi yazar; 1 (yeni) ya da 0 (zaten vardi) dondurur.
+    def insert_event(self, event):
+        """Olayi yazar; 1 (yeni) ya da 0 (zaten vardi) dondurur.
         Veritabani kapaliysa yazabilene kadar bekler; asla vazgecmez."""
         delay = RETRY_START_S
         had_error = False
@@ -76,7 +105,7 @@ class Database:
                     self.conn = psycopg.connect(self.dsn)
                     if had_error:
                         print("[alarm] VERITABANI GERI GELDI, devam ediliyor")
-                cur = self.conn.execute(INSERT_ALARM_SQL, alarm)
+                cur = self.conn.execute(INSERT_EVENT_SQL, event)
                 self.conn.commit()
                 return cur.rowcount
             except psycopg.OperationalError as e:
@@ -111,10 +140,13 @@ def main():
     consumer.subscribe([KAFKA_TOPIC], on_assign=on_assign)
     db = Database(DB_DSN)
 
-    read = alarms_new = alarms_dup = skipped = 0
+    # Acik alarmlar (sadece bellekte): {"METER-004": {"type", "started", "last_notice"}}
+    open_alarms = {}
+
+    read = events = skipped = 0
     start = time.monotonic()
     print(f"[alarm] group={GROUP_ID} basladi. PID={os.getpid()}. "
-          f"Sinirlar: {VOLTAGE_LOW}-{VOLTAGE_HIGH} V. Durdurmak icin Ctrl+C")
+          f"Sinirlar: {VOLTAGE_LOW}-{VOLTAGE_HIGH} V, hatirlatma {REMIND_EVERY_S} sn. Durdurmak icin Ctrl+C")
 
     try:
         while True:
@@ -136,39 +168,53 @@ def main():
                 consumer.commit(message=msg, asynchronous=False)
                 continue
 
-            # 2) Voltaji kontrol et. Tehlikeliyse ONCE tabloya yaz.
-            result = check_voltage(reading)
-            if result:
-                alarm_type, value, threshold = result
-                alarm = {
-                    "meter_id": reading["meter_id"],
+            # 2) Bu okuma bir olay mi? (START / REMINDER / END / hicbiri)
+            meter_id = reading["meter_id"]
+            decision = decide_event(reading, open_alarms.get(meter_id))
+            if decision:
+                event_name, alarm_type = decision
+                event = {
+                    "meter_id": meter_id,
                     "timestamp": reading["timestamp"],
                     "alarm_type": alarm_type,
-                    "value": value,
-                    "threshold": threshold,
+                    "value": reading["voltage"],
+                    "threshold": THRESHOLDS[alarm_type],
+                    "event": event_name,
                 }
-                if db.insert_alarm(alarm) == 1:
-                    alarms_new += 1
-                    print(f"[ALARM] {alarm['meter_id']} {alarm['timestamp']} "
-                          f"{alarm_type}: {value} V (sinir {threshold} V) -> tabloya yazildi")
-                else:
-                    alarms_dup += 1
-                    print(f"[alarm] KOPYA: {alarm['meter_id']} {alarm['timestamp']} {alarm_type} zaten tabloda")
+                # ONCE tabloya yaz
+                db.insert_event(event)
+                events += 1
 
-            # 3) SONRA ayraci koy (normal sayfada da: "buraya kadar kontrol ettim")
+                # Yazildiktan sonra bellekteki durumu guncelle
+                if event_name == "START":
+                    open_alarms[meter_id] = {"type": alarm_type, "started": reading["time"],
+                                             "last_notice": reading["time"]}
+                    print(f"[ALARM] START    {meter_id} {alarm_type}: {reading['voltage']} V  ({reading['timestamp']})")
+                elif event_name == "REMINDER":
+                    open_alarms[meter_id]["last_notice"] = reading["time"]
+                    minutes = (reading["time"] - open_alarms[meter_id]["started"]).total_seconds() / 60
+                    print(f"[ALARM] REMINDER {meter_id} {alarm_type}: {minutes:.1f} dk'dir suruyor, "
+                          f"su an {reading['voltage']} V")
+                else:  # END
+                    seconds = (reading["time"] - open_alarms[meter_id]["started"]).total_seconds()
+                    del open_alarms[meter_id]
+                    print(f"[ALARM] END      {meter_id} {alarm_type}: normale dondu ({reading['voltage']} V), "
+                          f"ariza {seconds:.0f} sn surdu")
+
+            # 3) SONRA ayraci koy
             consumer.commit(message=msg, asynchronous=False)
 
             if read % 100 == 0:
-                print(f"[alarm] kontrol edilen={read} yeni_alarm={alarms_new} "
-                      f"kopya={alarms_dup} atlanan={skipped}")
+                print(f"[alarm] kontrol edilen={read} olay={events} acik_alarm={len(open_alarms)} "
+                      f"atlanan={skipped}")
     except KeyboardInterrupt:
         pass
     finally:
         elapsed = time.monotonic() - start
         consumer.close()
         db.close()
-        print(f"[alarm] kapandi. Kontrol edilen {read}, yeni alarm {alarms_new}, "
-              f"kopya {alarms_dup}, atlanan {skipped}. Sure {elapsed:.1f} sn")
+        print(f"[alarm] kapandi. Kontrol edilen {read}, olay {events}, acik alarm {len(open_alarms)}, "
+              f"atlanan {skipped}. Sure {elapsed:.1f} sn")
 
 
 if __name__ == "__main__":
