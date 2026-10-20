@@ -1,5 +1,5 @@
 """
-Alarm servisi v3: Kafka'daki okumalari izler; voltaj sinir disina cikinca alarm
+Alarm servisi v4: Kafka'daki okumalari izler; voltaj sinir disina cikinca alarm
 OLAYLARINI PostgreSQL'deki alarms tablosuna yazar:
 
     START     ariza basladi (ilk tehlikeli okuma)
@@ -12,8 +12,10 @@ Zamanlar okumanin kendi timestamp'ine gore hesaplanir (servisin saatine gore deg
 Kitap ve ayrac: db_writer ile AYNI kitabi okur ama kendi ekibi ("alarm") ve
 kendi ayraci vardir. Kural: ONCE olayi tabloya yaz, SONRA ayraci koy.
 
-Bilinen sinir (v3): Acik alarmlar sadece BELLEKTE tutuluyor. Servis ariza
-ortasinda kapanirsa bu bilgi kaybolur. (Bir sonraki chaos testinin konusu.)
+v4'te yeni: Acik alarmlar bellekte tutulur AMA servis acilirken TABLODAN geri
+yuklenir (tek dogruluk kaynagi = alarms tablosu). Her sayacin EN SON olayi
+START ya da REMINDER ise o sayacin alarmi hala acik sayilir; END ise kapali.
+Boylece servis ariza ortasinda kapanip acilsa bile ikinci bir START yazilmaz.
 
 Sinirlar (EN 50160): 230 V +/- %10 -> 207 V alti LOW_VOLTAGE, 253 V ustu HIGH_VOLTAGE.
 """
@@ -45,6 +47,18 @@ INSERT_EVENT_SQL = """
     INSERT INTO alarms (meter_id, timestamp, alarm_type, value, threshold, event)
     VALUES (%(meter_id)s, %(timestamp)s, %(alarm_type)s, %(value)s, %(threshold)s, %(event)s)
     ON CONFLICT (meter_id, timestamp, alarm_type) DO NOTHING
+"""
+
+# Her sayacin en son olayi + o alarmin en son START zamani.
+# Ayni anda iki olay varsa (tip degisimi) END olmayan tercih edilir.
+LOAD_OPEN_ALARMS_SQL = """
+    SELECT DISTINCT ON (a.meter_id)
+           a.meter_id, a.alarm_type, a.event, a.timestamp,
+           (SELECT max(s.timestamp) FROM alarms s
+             WHERE s.meter_id = a.meter_id AND s.alarm_type = a.alarm_type
+               AND s.event = 'START') AS started
+    FROM alarms a
+    ORDER BY a.meter_id, a.timestamp DESC, (a.event = 'END')
 """
 
 
@@ -95,8 +109,29 @@ class Database:
         self.conn = None
 
     def insert_event(self, event):
-        """Olayi yazar; 1 (yeni) ya da 0 (zaten vardi) dondurur.
-        Veritabani kapaliysa yazabilene kadar bekler; asla vazgecmez."""
+        """Olayi yazar; 1 (yeni) ya da 0 (zaten vardi) dondurur."""
+        def action(conn):
+            cur = conn.execute(INSERT_EVENT_SQL, event)
+            conn.commit()
+            return cur.rowcount
+        return self._with_retry(action)
+
+    def load_open_alarms(self):
+        """Tablodan acik alarmlari okur: {"METER-005": {"type", "started", "last_notice"}}."""
+        def action(conn):
+            rows = conn.execute(LOAD_OPEN_ALARMS_SQL).fetchall()
+            conn.commit()
+            return rows
+        open_alarms = {}
+        for meter_id, alarm_type, event, ts, started in self._with_retry(action):
+            if event in ("START", "REMINDER"):
+                open_alarms[meter_id] = {"type": alarm_type,
+                                         "started": started or ts,
+                                         "last_notice": ts}
+        return open_alarms
+
+    def _with_retry(self, action):
+        """action(conn) calistirir. Veritabani kapaliysa bekleyip tekrar dener; asla vazgecmez."""
         delay = RETRY_START_S
         had_error = False
         while True:
@@ -105,9 +140,7 @@ class Database:
                     self.conn = psycopg.connect(self.dsn)
                     if had_error:
                         print("[alarm] VERITABANI GERI GELDI, devam ediliyor")
-                cur = self.conn.execute(INSERT_EVENT_SQL, event)
-                self.conn.commit()
-                return cur.rowcount
+                return action(self.conn)
             except psycopg.OperationalError as e:
                 had_error = True
                 first_line = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
@@ -140,8 +173,15 @@ def main():
     consumer.subscribe([KAFKA_TOPIC], on_assign=on_assign)
     db = Database(DB_DSN)
 
-    # Acik alarmlar (sadece bellekte): {"METER-004": {"type", "started", "last_notice"}}
-    open_alarms = {}
+    # Acik alarmlar bellekte tutulur ama ACILISTA TABLODAN geri yuklenir.
+    # {"METER-004": {"type", "started", "last_notice"}}
+    open_alarms = db.load_open_alarms()
+    if open_alarms:
+        for m, a in sorted(open_alarms.items()):
+            print(f"[alarm] TABLODAN GERI YUKLENDI: {m} {a['type']} acik "
+                  f"(START {a['started'].isoformat(timespec='seconds')})")
+    else:
+        print("[alarm] Tabloda acik alarm yok.")
 
     read = events = skipped = 0
     start = time.monotonic()
