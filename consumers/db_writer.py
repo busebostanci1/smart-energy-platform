@@ -1,5 +1,5 @@
 """
-DB Writer v2: Kafka'daki sayac okumalarini PostgreSQL'e yazar.
+DB Writer v3: Kafka'daki sayac okumalarini PostgreSQL'e yazar.
 
 Kural (kitap ve ayrac):
   1) Once okumayi tabloya yaz ve commit et
@@ -7,9 +7,14 @@ Kural (kitap ve ayrac):
 Ikisinin arasinda cokersek: kayip YOK, kopya olur.
 Kopyayi ON CONFLICT DO NOTHING zararsiz hale getirir (rowcount = 0).
 
-v2'de yeni: Veritabani kapaliysa program kapanmaz. Ayni okumayi elinde tutup
+v2: Veritabani kapaliysa program kapanmaz. Ayni okumayi elinde tutup
 bekler ve tekrar dener. Bekleme suresi her seferinde ikiye katlanir
 (1, 2, 4, 8, 16, 30, 30... sn). Buna "exponential backoff" denir.
+
+v3'te yeni: /metrics (port 8001). Prometheus bu adrese bakip servisin
+skor tahtasini okur:
+  - 4 counter (sadece artar): okunan, yeni, kopya, atlanan
+  - 1 gauge (inip cikar): db_up (1 = veritabanina yazabiliyorum, 0 = hayir)
 
 Not: Baglanti denemesi en fazla connect_timeout kadar surer (localhost iki adres
 denedigi icin Windows'ta ~10 sn). Yoksa okuyucu kapinin onunde donup kalabilir.
@@ -23,6 +28,7 @@ import time
 
 import psycopg
 from confluent_kafka import Consumer
+from prometheus_client import Counter, Gauge, start_http_server
 
 KAFKA_BOOTSTRAP = "localhost:9092"
 KAFKA_TOPIC = "meter-data"
@@ -31,6 +37,8 @@ GROUP_ID = "db-writer"
 # sonsuza kadar bekleyebiliyor (conn_test.py ile olctuk). 5 sn icinde cevap yoksa vazgec.
 DB_DSN = ("host=localhost port=5432 dbname=smart_energy user=energy_app password=smartenergy "
           "connect_timeout=5")
+
+METRICS_PORT = 8001   # Prometheus bu porttan skor tahtasini okuyacak
 
 RETRY_START_S = 1     # ilk bekleme
 RETRY_MAX_S = 30      # bekleme en fazla bu kadar uzar
@@ -42,6 +50,19 @@ INSERT_SQL = """
     VALUES (%(meter_id)s, %(timestamp)s, %(consumption)s, %(voltage)s, %(current)s, %(power)s, %(status)s)
     ON CONFLICT (meter_id, timestamp) DO NOTHING
 """
+
+# --- Skor tahtasi (metrikler) ---
+# Counter: sadece artar. Gauge: inip cikar.
+MESSAGES_READ = Counter("db_writer_messages_read_total",
+                        "Kafka'dan okunan toplam mesaj")
+ROWS_INSERTED = Counter("db_writer_rows_inserted_total",
+                        "Tabloya yeni yazilan satir")
+ROWS_DUPLICATE = Counter("db_writer_rows_duplicate_total",
+                         "ON CONFLICT ile atlanan kopya satir")
+MESSAGES_SKIPPED = Counter("db_writer_messages_skipped_total",
+                           "Bozuk oldugu icin atlanan mesaj")
+DB_UP = Gauge("db_writer_db_up",
+              "Veritabanina yazabiliyor mu (1 = evet, 0 = hayir)")
 
 
 def parse(value):
@@ -70,9 +91,11 @@ class Database:
                         print("[db-writer] VERITABANI GERI GELDI, devam ediliyor")
                 cur = self.conn.execute(INSERT_SQL, reading)
                 self.conn.commit()
+                DB_UP.set(1)   # commit basarili: veritabani ayakta
                 return cur.rowcount
             except psycopg.OperationalError as e:
                 had_error = True
+                DB_UP.set(0)   # veritabanina ulasilamadi
                 first_line = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
                 print(f"[db-writer] VERITABANI YOK ({first_line}). {delay} sn sonra tekrar denenecek")
                 self.close()
@@ -103,9 +126,13 @@ def main():
     consumer.subscribe([KAFKA_TOPIC], on_assign=on_assign)
     db = Database(DB_DSN)
 
+    # Skor tahtasini yayinlamaya basla: http://localhost:8001/metrics
+    start_http_server(METRICS_PORT)
+
     read = inserted = duplicates = skipped = 0
     start = time.monotonic()
-    print(f"[db-writer] group={GROUP_ID} basladi. PID={os.getpid()}. Durdurmak icin Ctrl+C")
+    print(f"[db-writer] group={GROUP_ID} basladi. PID={os.getpid()}. "
+          f"Metrikler: http://localhost:{METRICS_PORT}/metrics. Durdurmak icin Ctrl+C")
 
     try:
         while True:
@@ -117,12 +144,14 @@ def main():
                 continue
 
             read += 1
+            MESSAGES_READ.inc()
 
             # Bozuk mesaj: tabloya yazma, ama ayraci gec (yoksa sonsuza kadar takilir)
             try:
                 reading = parse(msg.value())
             except (ValueError, TypeError, KeyError) as e:
                 skipped += 1
+                MESSAGES_SKIPPED.inc()
                 print(f"[db-writer] ATLANDI P{msg.partition()} offset={msg.offset()}: {e!r}")
                 consumer.commit(message=msg, asynchronous=False)
                 continue
@@ -130,8 +159,10 @@ def main():
             # 1) ONCE tablo (gerekirse bekleyip tekrar dener)
             if db.insert(reading) == 1:
                 inserted += 1
+                ROWS_INSERTED.inc()
             else:
                 duplicates += 1
+                ROWS_DUPLICATE.inc()
 
             # 2) SONRA ayrac
             consumer.commit(message=msg, asynchronous=False)
