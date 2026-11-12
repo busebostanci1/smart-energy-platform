@@ -1,5 +1,5 @@
 """
-Alarm servisi v4: Kafka'daki okumalari izler; voltaj sinir disina cikinca alarm
+Alarm servisi v5: Kafka'daki okumalari izler; voltaj sinir disina cikinca alarm
 OLAYLARINI PostgreSQL'deki alarms tablosuna yazar:
 
     START     ariza basladi (ilk tehlikeli okuma)
@@ -12,10 +12,16 @@ Zamanlar okumanin kendi timestamp'ine gore hesaplanir (servisin saatine gore deg
 Kitap ve ayrac: db_writer ile AYNI kitabi okur ama kendi ekibi ("alarm") ve
 kendi ayraci vardir. Kural: ONCE olayi tabloya yaz, SONRA ayraci koy.
 
-v4'te yeni: Acik alarmlar bellekte tutulur AMA servis acilirken TABLODAN geri
+v4: Acik alarmlar bellekte tutulur AMA servis acilirken TABLODAN geri
 yuklenir (tek dogruluk kaynagi = alarms tablosu). Her sayacin EN SON olayi
 START ya da REMINDER ise o sayacin alarmi hala acik sayilir; END ise kapali.
 Boylece servis ariza ortasinda kapanip acilsa bile ikinci bir START yazilmaz.
+
+v5'te yeni: /metrics (port 8002). Skor tahtasi:
+  - Counter: okunan, atlanan, yazilan olay (event etiketiyle: START/REMINDER/END)
+  - Gauge: su an acik alarm sayisi (open_alarms sozlugunun boyutu)
+db_up YOK: alarm servisi veritabanina sadece olay olunca dokunur, bu yuzden
+"veritabani ayakta mi" bilgisi burada yaniltici olurdu.
 
 Sinirlar (EN 50160): 230 V +/- %10 -> 207 V alti LOW_VOLTAGE, 253 V ustu HIGH_VOLTAGE.
 """
@@ -26,6 +32,7 @@ from datetime import datetime
 
 import psycopg
 from confluent_kafka import Consumer
+from prometheus_client import Counter, Gauge, start_http_server
 
 KAFKA_BOOTSTRAP = "localhost:9092"
 KAFKA_TOPIC = "meter-data"
@@ -33,6 +40,8 @@ GROUP_ID = "alarm"
 # connect_timeout=5: Windows'ta kapali veritabanina baglanti sonsuza kadar bekleyebiliyor
 DB_DSN = ("host=localhost port=5432 dbname=smart_energy user=energy_app password=smartenergy "
           "connect_timeout=5")
+
+METRICS_PORT = 8002    # Prometheus bu porttan skor tahtasini okuyacak
 
 VOLTAGE_LOW = 207.0    # bunun altinda: LOW_VOLTAGE
 VOLTAGE_HIGH = 253.0   # bunun ustunde: HIGH_VOLTAGE
@@ -60,6 +69,22 @@ LOAD_OPEN_ALARMS_SQL = """
     FROM alarms a
     ORDER BY a.meter_id, a.timestamp DESC, (a.event = 'END')
 """
+
+# --- Skor tahtasi (metrikler) ---
+# Counter: sadece artar. Gauge: inip cikar.
+MESSAGES_READ = Counter("alarm_messages_read_total",
+                        "Kafka'dan okunan toplam mesaj")
+MESSAGES_SKIPPED = Counter("alarm_messages_skipped_total",
+                           "Bozuk oldugu icin atlanan mesaj")
+# Etiketli counter: ayni sayac, event etiketine gore bolunur (START / REMINDER / END)
+ALARM_EVENTS = Counter("alarm_events_total",
+                       "Tabloya yazilan alarm olaylari", ["event"])
+OPEN_ALARMS = Gauge("alarm_open_alarms",
+                    "Su an acik alarm sayisi (alarmi suren sayac sayisi)")
+
+# Etiketli satirlar ilk olay gelene kadar /metrics'te gorunmez. 0 ile onceden olustur.
+for _event in ("START", "REMINDER", "END"):
+    ALARM_EVENTS.labels(event=_event)
 
 
 def parse(value):
@@ -173,9 +198,14 @@ def main():
     consumer.subscribe([KAFKA_TOPIC], on_assign=on_assign)
     db = Database(DB_DSN)
 
+    # Skor tahtasini ONCE yayinla: veritabani kapaliyken servis beklese bile
+    # http://localhost:8002/metrics sayfasi acik olsun.
+    start_http_server(METRICS_PORT)
+
     # Acik alarmlar bellekte tutulur ama ACILISTA TABLODAN geri yuklenir.
     # {"METER-004": {"type", "started", "last_notice"}}
     open_alarms = db.load_open_alarms()
+    OPEN_ALARMS.set(len(open_alarms))   # acilista gauge'u tablodaki gercege esitle
     if open_alarms:
         for m, a in sorted(open_alarms.items()):
             print(f"[alarm] TABLODAN GERI YUKLENDI: {m} {a['type']} acik "
@@ -186,7 +216,8 @@ def main():
     read = events = skipped = 0
     start = time.monotonic()
     print(f"[alarm] group={GROUP_ID} basladi. PID={os.getpid()}. "
-          f"Sinirlar: {VOLTAGE_LOW}-{VOLTAGE_HIGH} V, hatirlatma {REMIND_EVERY_S} sn. Durdurmak icin Ctrl+C")
+          f"Sinirlar: {VOLTAGE_LOW}-{VOLTAGE_HIGH} V, hatirlatma {REMIND_EVERY_S} sn. "
+          f"Metrikler: http://localhost:{METRICS_PORT}/metrics. Durdurmak icin Ctrl+C")
 
     try:
         while True:
@@ -198,12 +229,14 @@ def main():
                 continue
 
             read += 1
+            MESSAGES_READ.inc()
 
             # 1) Sayfayi oku. Okunamiyorsa (bozuk mesaj) atla ve ayraci gec.
             try:
                 reading = parse(msg.value())
             except (ValueError, TypeError, KeyError) as e:
                 skipped += 1
+                MESSAGES_SKIPPED.inc()
                 print(f"[alarm] ATLANDI P{msg.partition()} offset={msg.offset()}: {e!r}")
                 consumer.commit(message=msg, asynchronous=False)
                 continue
@@ -224,20 +257,23 @@ def main():
                 # ONCE tabloya yaz
                 db.insert_event(event)
                 events += 1
+                ALARM_EVENTS.labels(event=event_name).inc()
 
                 # Yazildiktan sonra bellekteki durumu guncelle
                 if event_name == "START":
                     open_alarms[meter_id] = {"type": alarm_type, "started": reading["time"],
                                              "last_notice": reading["time"]}
+                    OPEN_ALARMS.set(len(open_alarms))   # sozluk buyudu
                     print(f"[ALARM] START    {meter_id} {alarm_type}: {reading['voltage']} V  ({reading['timestamp']})")
                 elif event_name == "REMINDER":
-                    open_alarms[meter_id]["last_notice"] = reading["time"]
+                    open_alarms[meter_id]["last_notice"] = reading["time"]   # boyut degismedi
                     minutes = (reading["time"] - open_alarms[meter_id]["started"]).total_seconds() / 60
                     print(f"[ALARM] REMINDER {meter_id} {alarm_type}: {minutes:.1f} dk'dir suruyor, "
                           f"su an {reading['voltage']} V")
                 else:  # END
                     seconds = (reading["time"] - open_alarms[meter_id]["started"]).total_seconds()
                     del open_alarms[meter_id]
+                    OPEN_ALARMS.set(len(open_alarms))   # sozluk kuculdu
                     print(f"[ALARM] END      {meter_id} {alarm_type}: normale dondu ({reading['voltage']} V), "
                           f"ariza {seconds:.0f} sn surdu")
 
