@@ -2,6 +2,10 @@ global:
   scrape_interval: 15s
 
 scrape_configs:
+  - job_name: "gateway"
+    static_configs:
+      - targets: ["localhost:8000"]
+
   - job_name: "db_writer"
     static_configs:
       - targets: ["localhost:8001"]
@@ -9,3 +13,7 @@ scrape_configs:
   - job_name: "alarm_service"
     static_configs:
       - targets: ["localhost:8002"]
+
+  - job_name: "kafka_lag"
+    static_configs:
+      - targets: ["localhost:8003"]
