@@ -1,5 +1,5 @@
 """
-DB Writer v3: Kafka'daki sayac okumalarini PostgreSQL'e yazar.
+DB Writer v4: Kafka'daki sayac okumalarini PostgreSQL'e yazar.
 
 Kural (kitap ve ayrac):
   1) Once okumayi tabloya yaz ve commit et
@@ -11,23 +11,28 @@ v2: Veritabani kapaliysa program kapanmaz. Ayni okumayi elinde tutup
 bekler ve tekrar dener. Bekleme suresi her seferinde ikiye katlanir
 (1, 2, 4, 8, 16, 30, 30... sn). Buna "exponential backoff" denir.
 
-v3'te yeni: /metrics (port 8001). Prometheus bu adrese bakip servisin
+v3: /metrics (port 8001). Prometheus bu adrese bakip servisin
 skor tahtasini okur:
   - 4 counter (sadece artar): okunan, yeni, kopya, atlanan
   - 1 gauge (inip cikar): db_up (1 = veritabanina yazabiliyorum, 0 = hayir)
 
+v4 (yeni): Uzun veritabani kesintisinde cokmez.
+  - DB yokken okuma DURAKLATILIR (pause) ve bekleme sirasinda poll cagrilmaya
+    devam eder; boylece Kafka bizi "olu" sanip gruptan cikarmaz
+    (max.poll.interval.ms = 5 dk).
+  - DB gelince okuma devam eder (resume).
+  - Yine de gruptan cikarilirsak commit hatasi programi oldurmez; mesaj yeniden
+    okunur, kopyayi ON CONFLICT zararsiz yapar.
+
 Not: Baglanti denemesi en fazla connect_timeout kadar surer (localhost iki adres
 denedigi icin Windows'ta ~10 sn). Yoksa okuyucu kapinin onunde donup kalabilir.
-
-Bilinen sinir: Bekleme 5 dakikayi gecerse Kafka okuyucuyu gruptan cikarir
-(max.poll.interval.ms). Kayip yine olmaz; okuyucuyu yeniden baslatmak gerekir.
 """
 import json
 import os
 import time
 
 import psycopg
-from confluent_kafka import Consumer
+from confluent_kafka import Consumer, KafkaError, KafkaException, TopicPartition
 from prometheus_client import Counter, Gauge, start_http_server
 
 KAFKA_BOOTSTRAP = "localhost:9092"
@@ -51,6 +56,13 @@ INSERT_SQL = """
     ON CONFLICT (meter_id, timestamp) DO NOTHING
 """
 
+# Commit sirasinda bu hatalari alirsak "gruptan ciktik" demektir: mesaj yeniden okunur.
+LEFT_GROUP_ERRORS = (
+    KafkaError.UNKNOWN_MEMBER_ID,
+    KafkaError.ILLEGAL_GENERATION,
+    KafkaError.REBALANCE_IN_PROGRESS,
+)
+
 # --- Skor tahtasi (metrikler) ---
 # Counter: sadece artar. Gauge: inip cikar.
 MESSAGES_READ = Counter("db_writer_messages_read_total",
@@ -72,11 +84,20 @@ def parse(value):
 
 
 class Database:
-    """Veritabani baglantisi. Baglanti koparsa bekleyip tekrar baglanir."""
+    """Veritabani baglantisi. Baglanti koparsa bekleyip tekrar baglanir.
 
-    def __init__(self, dsn):
+    Opsiyonel kancalar (hook):
+      on_down:    kesinti BASLADIGINDA bir kez cagrilir
+      on_wait:    bekleme sirasinda yaklasik her saniye cagrilir
+      on_recover: yazma tekrar basarili oldugunda cagrilir
+    """
+
+    def __init__(self, dsn, on_down=None, on_wait=None, on_recover=None):
         self.dsn = dsn
         self.conn = None
+        self.on_down = on_down
+        self.on_wait = on_wait
+        self.on_recover = on_recover
 
     def insert(self, reading):
         """Okumayi yazar ve 1 (yeni) ya da 0 (kopya) dondurur.
@@ -92,15 +113,30 @@ class Database:
                 cur = self.conn.execute(INSERT_SQL, reading)
                 self.conn.commit()
                 DB_UP.set(1)   # commit basarili: veritabani ayakta
+                if had_error and self.on_recover:
+                    self.on_recover()
                 return cur.rowcount
             except psycopg.OperationalError as e:
+                if not had_error and self.on_down:
+                    self.on_down()
                 had_error = True
                 DB_UP.set(0)   # veritabanina ulasilamadi
                 first_line = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
                 print(f"[db-writer] VERITABANI YOK ({first_line}). {delay} sn sonra tekrar denenecek")
                 self.close()
-                time.sleep(delay)
+                self._wait(delay)
                 delay = min(delay * 2, RETRY_MAX_S)
+
+    def _wait(self, seconds):
+        """Bekler ama araya girip on_wait cagirir (Kafka'ya 'yasiyorum' demek icin)."""
+        end = time.monotonic() + seconds
+        while True:
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return
+            if self.on_wait:
+                self.on_wait()
+            time.sleep(min(1.0, remaining))
 
     def close(self):
         if self.conn is not None:
@@ -109,6 +145,20 @@ class Database:
             except Exception:
                 pass
             self.conn = None
+
+
+def commit_safely(consumer, msg):
+    """Ayraci koyar. Gruptan cikarilmissak programi oldurmez, mesaj yeniden okunur."""
+    try:
+        consumer.commit(message=msg, asynchronous=False)
+        return True
+    except KafkaException as e:
+        err = e.args[0]
+        if err.code() in LEFT_GROUP_ERRORS:
+            print(f"[db-writer] UYARI: ayrac konamadi ({err.name()}); mesaj yeniden okunacak, "
+                  f"kopyayi ON CONFLICT yakalar")
+            return False
+        raise
 
 
 def main():
@@ -123,8 +173,24 @@ def main():
     def on_assign(c, partitions):
         print(f"[db-writer] ATANDI: {[p.partition for p in partitions]}")
 
+    # --- v4: veritabani kesintisinde okumayi duraklat, ama "yasiyorum" demeye devam et ---
+    def on_db_down():
+        consumer.pause(consumer.assignment())
+        print("[db-writer] Okuma DURAKLATILDI (pause); Kafka uyeligi korunuyor")
+
+    def on_db_wait():
+        # Duraklatilmis partition'lardan mesaj gelmemeli. Yine de bir tane sizarsa
+        # ayraci o mesaja geri al: kayip olmasin, DB gelince yeniden okunur.
+        msg = consumer.poll(0)
+        if msg is not None and msg.error() is None:
+            consumer.seek(TopicPartition(msg.topic(), msg.partition(), msg.offset()))
+
+    def on_db_recover():
+        consumer.resume(consumer.assignment())
+        print("[db-writer] Okuma DEVAM EDIYOR (resume)")
+
     consumer.subscribe([KAFKA_TOPIC], on_assign=on_assign)
-    db = Database(DB_DSN)
+    db = Database(DB_DSN, on_down=on_db_down, on_wait=on_db_wait, on_recover=on_db_recover)
 
     # Skor tahtasini yayinlamaya basla: http://localhost:8001/metrics
     start_http_server(METRICS_PORT)
@@ -153,7 +219,7 @@ def main():
                 skipped += 1
                 MESSAGES_SKIPPED.inc()
                 print(f"[db-writer] ATLANDI P{msg.partition()} offset={msg.offset()}: {e!r}")
-                consumer.commit(message=msg, asynchronous=False)
+                commit_safely(consumer, msg)
                 continue
 
             # 1) ONCE tablo (gerekirse bekleyip tekrar dener)
@@ -165,7 +231,7 @@ def main():
                 ROWS_DUPLICATE.inc()
 
             # 2) SONRA ayrac
-            consumer.commit(message=msg, asynchronous=False)
+            commit_safely(consumer, msg)
 
             if read % 500 == 0:
                 print(f"[db-writer] okunan={read} yeni={inserted} kopya={duplicates} "
