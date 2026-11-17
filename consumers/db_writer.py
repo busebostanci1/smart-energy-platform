@@ -1,5 +1,5 @@
 """
-DB Writer v4: Kafka'daki sayac okumalarini PostgreSQL'e yazar.
+DB Writer v4.1: Kafka'daki sayac okumalarini PostgreSQL'e yazar.
 
 Kural (kitap ve ayrac):
   1) Once okumayi tabloya yaz ve commit et
@@ -16,13 +16,17 @@ skor tahtasini okur:
   - 4 counter (sadece artar): okunan, yeni, kopya, atlanan
   - 1 gauge (inip cikar): db_up (1 = veritabanina yazabiliyorum, 0 = hayir)
 
-v4 (yeni): Uzun veritabani kesintisinde cokmez.
+v4: Uzun veritabani kesintisinde cokmez.
   - DB yokken okuma DURAKLATILIR (pause) ve bekleme sirasinda poll cagrilmaya
     devam eder; boylece Kafka bizi "olu" sanip gruptan cikarmaz
     (max.poll.interval.ms = 5 dk).
   - DB gelince okuma devam eder (resume).
   - Yine de gruptan cikarilirsak commit hatasi programi oldurmez; mesaj yeniden
     okunur, kopyayi ON CONFLICT zararsiz yapar.
+
+v4.1 (yeni): Acilista db_up'i OLCEREK ayarlar. Eskiden ilk yazima kadar 0 gorunurdu
+  (veritabani saglikliyken bile "dusmus" izlenimi). Simdi acilista bir kez
+  baglanmayi deneriz; sonuca gore 1 ya da 0 olur.
 
 Not: Baglanti denemesi en fazla connect_timeout kadar surer (localhost iki adres
 denedigi icin Windows'ta ~10 sn). Yoksa okuyucu kapinin onunde donup kalabilir.
@@ -98,6 +102,17 @@ class Database:
         self.on_down = on_down
         self.on_wait = on_wait
         self.on_recover = on_recover
+
+    def probe(self):
+        """Acilista bir kez baglanmayi dener, db_up'i ona gore ayarlar. True/False dondurur."""
+        try:
+            with psycopg.connect(self.dsn) as conn:
+                conn.execute("SELECT 1")
+            DB_UP.set(1)
+            return True
+        except psycopg.OperationalError:
+            DB_UP.set(0)
+            return False
 
     def insert(self, reading):
         """Okumayi yazar ve 1 (yeni) ya da 0 (kopya) dondurur.
@@ -194,6 +209,10 @@ def main():
 
     # Skor tahtasini yayinlamaya basla: http://localhost:8001/metrics
     start_http_server(METRICS_PORT)
+
+    # v4.1: db_up'i acilista olc (yoksa ilk yazima kadar 0 gorunur)
+    db_ok = db.probe()
+    print(f"[db-writer] Acilis kontrolu: veritabani {'AYAKTA' if db_ok else 'YOK (okuyunca tekrar denenecek)'}")
 
     read = inserted = duplicates = skipped = 0
     start = time.monotonic()
