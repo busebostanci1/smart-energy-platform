@@ -1,5 +1,5 @@
 """
-Kafka LAG exporter (v2): Prometheus'a yayinlar.
+Kafka LAG exporter (v3): Prometheus'a yayinlar.
 
 Her POLL_EVERY_S saniyede bir, her consumer grubu icin meter-data topic'inin her
 partition'inda
@@ -11,7 +11,12 @@ Gruplarin ayracina DOKUNMAZ: gruba katilmaz, sadece bakar.
 Neden ayri servis? db_writer olunce kendi LAG'ini yayinlayamaz; tam LAG'e en cok
 ihtiyac duydugumuz anda sessiz kalirdi.
 
-Bilinen sinir: Kafka'ya ulasilamazsa gauge son bilinen degerde kalir (bayat).
+v3 (yeni): Bayat deger sorunu cozuldu.
+  - kafka_lag_measure_ok{group}: son olcum basarili mi (1 = evet, 0 = hayir).
+    Kafka'ya ulasilamazsa 0 olur ve bu gauge'a alarm kurulur.
+  - Olcum basarisiz olunca o grubun eski LAG serileri SILINIR (eski deger yanlis
+    guvence vermesin).
+  - Ilk olcum gelene kadar measure_ok serisi YOKTUR (yanlis "0" gostermeyelim).
 """
 import time
 
@@ -29,6 +34,11 @@ POLL_EVERY_S = 15       # Prometheus'un scrape araligi ile ayni
 LAG = Gauge("kafka_consumer_lag",
             "Grubun okumadigi mesaj sayisi (kitabin sonu - ayrac)",
             ["group", "partition"])
+
+# Gauge: son olcum basarili mi? (1 = evet, 0 = hayir). Grup basina bir seri.
+LAG_OK = Gauge("kafka_lag_measure_ok",
+               "Son LAG olcumu basarili mi (1 = evet, 0 = hayir)",
+               ["group"])
 
 
 def lag_of_group(group):
@@ -58,14 +68,27 @@ def main():
     start_http_server(METRICS_PORT)
     print(f"[lag] basladi. Gruplar: {GROUPS}. Metrikler: http://localhost:{METRICS_PORT}/metrics. "
           f"Durdurmak icin Ctrl+C")
+    seen = {group: set() for group in GROUPS}   # her grup icin yayinladigimiz partition'lar
     try:
         while True:
             for group in GROUPS:
                 try:
-                    for partition, current, high, lag in lag_of_group(group):
-                        LAG.labels(group=group, partition=str(partition)).set(lag)
+                    rows = lag_of_group(group)
                 except Exception as e:
+                    # Olcum basarisiz: bayat degeri tutma, durumu acikca isaretle
+                    LAG_OK.labels(group=group).set(0)
+                    for partition in seen[group]:
+                        try:
+                            LAG.remove(group, partition)
+                        except KeyError:
+                            pass
+                    seen[group].clear()
                     print(f"[lag] {group} OLCULEMEDI: {e!r}")
+                    continue
+                for partition, current, high, lag in rows:
+                    LAG.labels(group=group, partition=str(partition)).set(lag)
+                    seen[group].add(str(partition))
+                LAG_OK.labels(group=group).set(1)
             time.sleep(POLL_EVERY_S)
     except KeyboardInterrupt:
         print("[lag] kapandi.")
