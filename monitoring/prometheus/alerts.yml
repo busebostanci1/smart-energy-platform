@@ -1,0 +1,18 @@
+groups:
+  - name: smart-energy-alerts
+    rules:
+      - alert: DbWriterLagHigh
+        expr: sum(kafka_consumer_lag{group="db-writer"}) > 500
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "db-writer 5 dakikadir 500'den fazla mesaj geride"
+
+      - alert: KafkaLagExporterDown
+        expr: up{job="kafka_lag"} == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "kafka_lag exporter yanit vermiyor, LAG alarmlari kor"
