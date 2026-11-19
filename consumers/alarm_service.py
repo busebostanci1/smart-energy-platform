@@ -1,5 +1,5 @@
 """
-Alarm servisi v5.1: Kafka'daki okumalari izler; voltaj sinir disina cikinca alarm
+Alarm servisi v5.2: Kafka'daki okumalari izler; voltaj sinir disina cikinca alarm
 OLAYLARINI PostgreSQL'deki alarms tablosuna yazar:
 
     START     ariza basladi (ilk tehlikeli okuma)
@@ -17,15 +17,19 @@ yuklenir (tek dogruluk kaynagi = alarms tablosu). Her sayacin EN SON olayi
 START ya da REMINDER ise o sayacin alarmi hala acik sayilir; END ise kapali.
 Boylece servis ariza ortasinda kapanip acilsa bile ikinci bir START yazilmaz.
 
-v5: /metrics (port 8002). Skor tahtasi:
+v5'te yeni: /metrics (port 8002). Skor tahtasi:
   - Counter: okunan, atlanan, yazilan olay (event etiketiyle: START/REMINDER/END)
   - Gauge: su an acik alarm sayisi (open_alarms sozlugunun boyutu)
 db_up YOK: alarm servisi veritabanina sadece olay olunca dokunur, bu yuzden
 "veritabani ayakta mi" bilgisi burada yaniltici olurdu.
 
-v5.1 (yeni): Sifre kodda DEGIL. PostgreSQL'in istemci kutuphanesi (libpq) sifreyi
-PGPASSWORD ortam degiskeninden kendiliginden okur; DSN'de password yok.
-Degisken tanimli degilse program acilista acik bir hata verip kapanir.
+v5.1: Veritabani sifresi kaynak kodda DEGIL; PGPASSWORD ortam degiskeninden gelir.
+
+v5.2: Uzun veritabani kesintisinde (>5 dk) Kafka'dan atilmayi onler (db_writer v4 ile
+ayni desen). DB kapaliyken: bolumler pause edilir, bekleme sirasinda her saniye
+poll(0) cagrilir (Kafka'ya "yasiyorum" denir), DB gelince resume. Ayrac koyma
+commit_safely ile yapilir: gruptan atilmissak coker degil, mesaj yeniden gelir
+(at-least-once; olay yazma ON CONFLICT DO NOTHING ile idempotent).
 
 Sinirlar (EN 50160): 230 V +/- %10 -> 207 V alti LOW_VOLTAGE, 253 V ustu HIGH_VOLTAGE.
 """
@@ -35,14 +39,14 @@ import time
 from datetime import datetime
 
 import psycopg
-from confluent_kafka import Consumer
+from confluent_kafka import Consumer, KafkaError, KafkaException, TopicPartition
 from prometheus_client import Counter, Gauge, start_http_server
 
 KAFKA_BOOTSTRAP = "localhost:9092"
 KAFKA_TOPIC = "meter-data"
 GROUP_ID = "alarm"
 # connect_timeout=5: Windows'ta kapali veritabanina baglanti sonsuza kadar bekleyebiliyor
-# Sifre burada YOK: PGPASSWORD ortam degiskeninden gelir (libpq otomatik okur).
+# Sifre YOK: libpq PGPASSWORD ortam degiskenini kendisi okur.
 DB_DSN = ("host=localhost port=5432 dbname=smart_energy user=energy_app "
           "connect_timeout=5")
 
@@ -56,6 +60,11 @@ REMIND_EVERY_S = 60    # ariza surerken kac saniyede bir hatirlatma yazilsin
 
 RETRY_START_S = 1      # ilk bekleme
 RETRY_MAX_S = 30       # bekleme en fazla bu kadar uzar
+
+# Gruptan atildigimizi gosteren Kafka hatalari: commit bunlarla basarisiz olabilir.
+LEFT_GROUP_ERRORS = (KafkaError.UNKNOWN_MEMBER_ID,
+                     KafkaError.ILLEGAL_GENERATION,
+                     KafkaError.REBALANCE_IN_PROGRESS)
 
 INSERT_EVENT_SQL = """
     INSERT INTO alarms (meter_id, timestamp, alarm_type, value, threshold, event)
@@ -132,11 +141,20 @@ def decide_event(reading, open_alarm):
 
 
 class Database:
-    """Veritabani baglantisi. Baglanti koparsa bekleyip tekrar baglanir (db_writer v2 ile ayni fikir)."""
+    """Veritabani baglantisi. Baglanti koparsa bekleyip tekrar baglanir.
+
+    Uc geri cagirma (hepsi istege bagli), Kafka tarafini canli tutmak icindir:
+      on_down()    kesinti BASLARKEN bir kez
+      on_wait()    bekleme sirasinda yaklasik her saniye
+      on_recover() veritabani geri gelip islem basarili olunca bir kez
+    """
 
     def __init__(self, dsn):
         self.dsn = dsn
         self.conn = None
+        self.on_down = None
+        self.on_wait = None
+        self.on_recover = None
 
     def insert_event(self, event):
         """Olayi yazar; 1 (yeni) ya da 0 (zaten vardi) dondurur."""
@@ -170,14 +188,30 @@ class Database:
                     self.conn = psycopg.connect(self.dsn)
                     if had_error:
                         print("[alarm] VERITABANI GERI GELDI, devam ediliyor")
-                return action(self.conn)
+                result = action(self.conn)
+                if had_error and self.on_recover:
+                    self.on_recover()
+                return result
             except psycopg.OperationalError as e:
+                if not had_error and self.on_down:
+                    self.on_down()                 # kesintinin ILK turunda bir kez
                 had_error = True
                 first_line = str(e).strip().splitlines()[0] if str(e).strip() else type(e).__name__
                 print(f"[alarm] VERITABANI YOK ({first_line}). {delay} sn sonra tekrar denenecek")
                 self.close()
-                time.sleep(delay)
+                self._wait(delay)
                 delay = min(delay * 2, RETRY_MAX_S)
+
+    def _wait(self, seconds):
+        """Uyku yerine: en fazla 1 sn'lik dilimlerle bekler, her dilimde on_wait() cagirir."""
+        end = time.monotonic() + seconds
+        while True:
+            if self.on_wait:
+                self.on_wait()
+            remaining = end - time.monotonic()
+            if remaining <= 0:
+                return
+            time.sleep(min(1.0, remaining))
 
     def close(self):
         if self.conn is not None:
@@ -186,6 +220,23 @@ class Database:
             except Exception:
                 pass
             self.conn = None
+
+
+def commit_safely(consumer, msg):
+    """Ayraci koyar. Gruptan atilmissak (uzun beklemeden sonra) COKMEZ: uyarir ve gecer.
+
+    Ayrac konmadiysa mesaj grup yeniden katilinca tekrar gelir. Zararsiz: olay
+    tabloya zaten yazildi ve yazma ON CONFLICT DO NOTHING ile idempotent.
+    """
+    try:
+        consumer.commit(message=msg, asynchronous=False)
+    except KafkaException as e:
+        err = e.args[0]
+        if err.code() in LEFT_GROUP_ERRORS:
+            print(f"[alarm] UYARI: ayrac konamadi ({err.name()}); mesaj yeniden gelecek "
+                  f"P{msg.partition()} offset={msg.offset()}")
+        else:
+            raise
 
 
 def main():
@@ -207,6 +258,25 @@ def main():
 
     consumer.subscribe([KAFKA_TOPIC], on_assign=on_assign)
     db = Database(DB_DSN)
+
+    # v5.2: DB kapaliyken Kafka'ya "yasiyorum" demeye devam et (max.poll.interval.ms: 5 dk)
+    def on_db_down():
+        print("[alarm] VERITABANI KESINTISI: bolumler duraklatildi (pause), poll surecek")
+        consumer.pause(consumer.assignment())
+
+    def on_db_wait():
+        m = consumer.poll(0)          # mesaj getirmez (pause); sadece "yasiyorum" der
+        if m is not None and not m.error():
+            # Pause'a ragmen sizan mesaj olursa isleme: ayni noktaya geri sar
+            consumer.seek(TopicPartition(m.topic(), m.partition(), m.offset()))
+
+    def on_db_recover():
+        print("[alarm] bolumler devam ettiriliyor (resume)")
+        consumer.resume(consumer.assignment())
+
+    db.on_down = on_db_down
+    db.on_wait = on_db_wait
+    db.on_recover = on_db_recover
 
     # Skor tahtasini ONCE yayinla: veritabani kapaliyken servis beklese bile
     # http://localhost:8002/metrics sayfasi acik olsun.
@@ -248,7 +318,7 @@ def main():
                 skipped += 1
                 MESSAGES_SKIPPED.inc()
                 print(f"[alarm] ATLANDI P{msg.partition()} offset={msg.offset()}: {e!r}")
-                consumer.commit(message=msg, asynchronous=False)
+                commit_safely(consumer, msg)
                 continue
 
             # 2) Bu okuma bir olay mi? (START / REMINDER / END / hicbiri)
@@ -288,7 +358,7 @@ def main():
                           f"ariza {seconds:.0f} sn surdu")
 
             # 3) SONRA ayraci koy
-            consumer.commit(message=msg, asynchronous=False)
+            commit_safely(consumer, msg)
 
             if read % 100 == 0:
                 print(f"[alarm] kontrol edilen={read} olay={events} acik_alarm={len(open_alarms)} "
