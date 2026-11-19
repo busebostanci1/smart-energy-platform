@@ -1,5 +1,5 @@
 """
-Alarm servisi v5: Kafka'daki okumalari izler; voltaj sinir disina cikinca alarm
+Alarm servisi v5.1: Kafka'daki okumalari izler; voltaj sinir disina cikinca alarm
 OLAYLARINI PostgreSQL'deki alarms tablosuna yazar:
 
     START     ariza basladi (ilk tehlikeli okuma)
@@ -17,11 +17,15 @@ yuklenir (tek dogruluk kaynagi = alarms tablosu). Her sayacin EN SON olayi
 START ya da REMINDER ise o sayacin alarmi hala acik sayilir; END ise kapali.
 Boylece servis ariza ortasinda kapanip acilsa bile ikinci bir START yazilmaz.
 
-v5'te yeni: /metrics (port 8002). Skor tahtasi:
+v5: /metrics (port 8002). Skor tahtasi:
   - Counter: okunan, atlanan, yazilan olay (event etiketiyle: START/REMINDER/END)
   - Gauge: su an acik alarm sayisi (open_alarms sozlugunun boyutu)
 db_up YOK: alarm servisi veritabanina sadece olay olunca dokunur, bu yuzden
 "veritabani ayakta mi" bilgisi burada yaniltici olurdu.
+
+v5.1 (yeni): Sifre kodda DEGIL. PostgreSQL'in istemci kutuphanesi (libpq) sifreyi
+PGPASSWORD ortam degiskeninden kendiliginden okur; DSN'de password yok.
+Degisken tanimli degilse program acilista acik bir hata verip kapanir.
 
 Sinirlar (EN 50160): 230 V +/- %10 -> 207 V alti LOW_VOLTAGE, 253 V ustu HIGH_VOLTAGE.
 """
@@ -38,7 +42,8 @@ KAFKA_BOOTSTRAP = "localhost:9092"
 KAFKA_TOPIC = "meter-data"
 GROUP_ID = "alarm"
 # connect_timeout=5: Windows'ta kapali veritabanina baglanti sonsuza kadar bekleyebiliyor
-DB_DSN = ("host=localhost port=5432 dbname=smart_energy user=energy_app password=smartenergy "
+# Sifre burada YOK: PGPASSWORD ortam degiskeninden gelir (libpq otomatik okur).
+DB_DSN = ("host=localhost port=5432 dbname=smart_energy user=energy_app "
           "connect_timeout=5")
 
 METRICS_PORT = 8002    # Prometheus bu porttan skor tahtasini okuyacak
@@ -184,6 +189,11 @@ class Database:
 
 
 def main():
+    # v5.1: sifre ortam degiskeninden gelmeli; yoksa acik bir hata ile hemen kapan
+    if "PGPASSWORD" not in os.environ:
+        raise SystemExit("[alarm] HATA: PGPASSWORD ortam degiskeni tanimli degil. "
+                         "Yeni bir CMD acin (setx sonrasi) ya da bu pencerede: set PGPASSWORD=...")
+
     consumer = Consumer({
         "bootstrap.servers": KAFKA_BOOTSTRAP,
         "group.id": GROUP_ID,
