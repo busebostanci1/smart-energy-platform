@@ -5,10 +5,12 @@ PHASE 5 - Adim 4b: Tek bir okumayi PostgreSQL'e yazma deneyi.
 2) Ayni okumayla duz INSERT          -> hata (kimlik ayni)
 3) INSERT ... ON CONFLICT DO NOTHING -> sessizce gecer
 4) Tabloda kac TEST satiri var?      -> 1 olmali
+
+Sifre kodda YOK: PGPASSWORD ortam degiskeninden gelir (libpq otomatik okur).
 """
 import psycopg
 
-DB_DSN = "host=localhost port=5432 dbname=smart_energy user=energy_app password=smartenergy"
+DB_DSN = "host=localhost port=5432 dbname=smart_energy user=energy_app"
 
 # Simulatorun gonderdigi mesajla ayni sekilde bir okuma (gercek veriye karismasin diye TEST-001)
 reading = {
