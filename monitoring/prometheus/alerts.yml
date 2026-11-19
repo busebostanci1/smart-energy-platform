@@ -16,3 +16,11 @@ groups:
           severity: warning
         annotations:
           summary: "kafka_lag exporter yanit vermiyor, LAG alarmlari kor"
+
+      - alert: KafkaLagMeasureFailed
+        expr: kafka_lag_measure_ok == 0
+        for: 1m
+        labels:
+          severity: warning
+        annotations:
+          summary: "LAG olculemiyor (Kafka'ya ulasilamiyor), grup {{ $labels.group }}"
