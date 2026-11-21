@@ -9,6 +9,14 @@ groups:
         annotations:
           summary: "db-writer 5 dakikadir 500'den fazla mesaj geride"
 
+      - alert: DbWriterDbDown
+        expr: db_writer_db_up == 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "db_writer 1 dakikadir veritabanina ulasamiyor (db_up = 0)"
+
       - alert: KafkaLagExporterDown
         expr: up{job="kafka_lag"} == 0
         for: 1m
