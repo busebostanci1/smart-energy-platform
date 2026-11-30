@@ -5,8 +5,8 @@
     "name": "ad4x6cm",
     "namespace": "default",
     "uid": "04500a04-7fd2-4652-bbb8-ec4138316824",
-    "resourceVersion": "1795277641261004",
-    "generation": 9,
+    "resourceVersion": "1796042354841984",
+    "generation": 10,
     "creationTimestamp": "2026-11-20T20:22:56Z",
     "labels": {
       "grafana.app/deprecatedInternalID": "2679330909470720"
@@ -16,7 +16,7 @@
       "grafana.app/folder": "",
       "grafana.app/saved-from-ui": "Grafana v13.1.0 (b309c9bb3b)",
       "grafana.app/updatedBy": "user:cfspg0396wow0c",
-      "grafana.app/updatedTimestamp": "2026-11-21T16:14:01Z"
+      "grafana.app/updatedTimestamp": "2026-11-30T12:39:14Z"
     }
   },
   "spec": {
@@ -107,6 +107,7 @@
               },
               "fieldConfig": {
                 "defaults": {
+                  "min": 0,
                   "thresholds": {
                     "mode": "absolute",
                     "steps": [
