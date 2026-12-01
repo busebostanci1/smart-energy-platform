@@ -103,3 +103,76 @@ loss, and the unique key plus `ON CONFLICT DO NOTHING` absorbs the duplicate
 - A systematic loss measurement during a Kafka broker restart under live traffic.
 - Behaviour when PostgreSQL changes while no message is flowing: `db_up` is only
   refreshed when `db_writer` touches the database.
+
+## Monitoring
+
+Prometheus scrapes four targets every 15 seconds: `gateway` (:8000),
+`db_writer` (:8001), `alarm_service` (:8002) and `kafka_lag` (:8003). Each
+service exposes its own metrics, for example read, inserted and duplicate
+counters, a `db_up` gauge, and the number of open alarms.
+
+### Alert rules (`monitoring/prometheus/alerts.yml`)
+
+| Alert | Condition | For | Why it exists |
+|---|---|---|---|
+| `DbWriterLagHigh` | `sum(kafka_consumer_lag{group="db-writer"}) > 500` | 5 min | Symptom alert: catches any cause that makes `db_writer` fall behind |
+| `DbWriterDbDown` | `db_writer_db_up == 0` | 1 min | Cause alert: fast, found after the lag alert proved too slow (6 min 20 s) |
+| `KafkaLagExporterDown` | `up{job="kafka_lag"} == 0` | 1 min | Watches the watcher: without the exporter the lag alerts would be blind |
+| `KafkaLagMeasureFailed` | `kafka_lag_measure_ok == 0` | 1 min | The exporter is alive but cannot reach Kafka |
+
+The `for` duration only delays *opening* an alert, which filters short blips.
+It never delays closing. There is no Alertmanager yet, so alerts are visible in
+the Prometheus UI but not sent anywhere.
+
+### Grafana dashboard
+
+The dashboard "Smart Energy - Pipeline" has five panels and refreshes every
+10 seconds. Its definition is versioned in
+`monitoring/grafana/smart-energy-pipeline.json`.
+
+| Panel | Query | Reading it |
+|---|---|---|
+| Service status | `up` | One tile per job: red 0 = down, green 1 = up |
+| DB connection | `db_writer_db_up` | Red 0 = `db_writer` cannot reach PostgreSQL |
+| Open alarms | `alarm_open_alarms` | Green 0 = none open, red = at least one |
+| Consumer LAG | `sum by (group) (kafka_consumer_lag)` | Backlog per consumer group, axis starts at 0 |
+| Message rate | `rate(...[1m])` of gateway delivered and rows inserted | The two lines overlap when the pipeline keeps up |
+
+A missing metric is shown in orange as "Veri Yok" (no data) on the DB and
+open-alarm tiles, because *unknown* is not the same as *zero* or *healthy*.
+
+To restore the dashboard on another Grafana: Dashboards, New, Import, and
+upload the JSON file.
+
+## Known Limitations
+
+These were found by testing or by reading the code, and are left as they are
+on purpose or for lack of time.
+
+- **`db_up` can be stale while idle.** `db_writer` only touches PostgreSQL when
+  it has a row to write, so with no traffic a database outage is invisible
+  until the next message arrives.
+- **`kafka_lag_exporter` opens a new Kafka consumer on every poll.** This is
+  cheap at this scale but wasteful.
+- **`commit_safely` was not exercised.** The safety net in `alarm_service` for
+  an offset commit after losing the consumer group exists, but no test has
+  triggered it (the 8-minute outage never removed the consumer from the group).
+- **Stat tiles show the last value of the selected time range.** With a very
+  wide range (for example 30 days) the sampling is coarse and a tile can show
+  an old value instead of the current state.
+- **The database password lives in an environment variable** (`PGPASSWORD`),
+  which is plain text in the user profile. It is never written to the code or
+  to Git.
+- **The Grafana dashboard is stored in Grafana, not in Git.** The JSON export
+  has to be refreshed by hand after every change.
+- **Single node.** One Kafka broker and one PostgreSQL instance, no replication.
+
+## Future Work
+
+- Run the whole stack with Docker Compose (not done yet: it needs WSL 2 on
+  Windows Home and the laptop is memory-constrained).
+- Add Alertmanager so that alerts are routed, grouped and sent to a channel
+  instead of only being visible in the Prometheus UI.
+- Measure message loss during a Kafka broker restart under live traffic.
+- Provision the Grafana dashboard from the JSON file automatically.
+- Replace the environment variable with a password file or a secret store.
