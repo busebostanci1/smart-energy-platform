@@ -92,8 +92,8 @@ loss, and the primary key plus `ON CONFLICT DO NOTHING` absorbs the duplicate
 |---|---|---|
 | `db_writer` killed with `taskkill /F` while meters kept publishing | Consumer lag grew at about 4.9 msg/s (10 meters every 2 s is 5 msg/s) while the other consumer group kept up | After restart the backlog was drained. Offsets and counters agreed: 13150 messages read, 13150 rows inserted, 0 duplicates |
 | PostgreSQL stopped, `db_writer` v3 | The consumer retried inside one call and stopped polling; after 5 minutes (`max.poll.interval.ms`) Kafka removed it from the group, the next offset commit was rejected and the process crashed | A real bug found by the test. After restart: 3000 read, 2999 new, 1 duplicate absorbed by `ON CONFLICT`. No loss |
-| PostgreSQL stopped for 8 minutes, `db_writer` v4 (keeps polling, pauses and resumes the partitions) | Stayed alive, retried with backoff 1, 2, 4, 8, 16, 30 s, resumed when the database returned | Gateway delivered 3580 = consumer read 3580 = rows inserted 3580 = table growth 3580. 0 duplicates |
-| PostgreSQL stopped for 8 minutes, `alarm_service` v5.2 | Stayed alive, kept polling, wrote the pending events after recovery | `START` 6 to 7, `REMINDER` 9 to 18, `END` 5 to 6: 11 new events, equal to the service's own counter |
+| PostgreSQL stopped for more than 8 minutes, `db_writer` v4 (keeps polling, pauses and resumes the partitions) | Stayed alive, retried with backoff 1, 2, 4, 8, 16, 30 s, resumed when the database returned | Gateway delivered 3580 = consumer read 3580 = rows inserted 3580 = table growth 3580. 0 duplicates |
+| PostgreSQL stopped for about 14 minutes (22:43 to 22:57), `alarm_service` v5.2 | Stayed alive, kept polling, wrote the pending events after recovery | `START` 6 to 7, `REMINDER` 9 to 18, `END` 5 to 6: 11 new events, equal to the service's own counter |
 | `kafka_lag_exporter` stopped | `KafkaLagExporterDown` was Pending after about 8 s and Firing after 1 min 28 s | Alert rule works as designed |
 | Kafka stopped while `kafka_lag_exporter` was running | The exporter kept publishing its last lag value (0) while Kafka was dead: a healthy-looking lie | Fixed in v3: a separate `kafka_lag_measure_ok` gauge (1/0) and the stale series are dropped on failure. Alert `KafkaLagMeasureFailed` |
 | PostgreSQL stopped, comparing two alerts | `DbWriterLagHigh` (lag above 500 for 5 min) fired after 6 min 20 s; `DbWriterDbDown` (`db_up == 0` for 1 min) fired after about 1 min | A symptom-based alert is slow, a cause-based alert is fast. Both are kept |
@@ -240,7 +240,7 @@ on purpose or for lack of time.
   cheap at this scale but wasteful.
 - **`commit_safely` was not exercised.** The safety net in `alarm_service` for
   an offset commit after losing the consumer group exists, but no test has
-  triggered it (the 8-minute outage never removed the consumer from the group).
+  triggered it (the outage tests never removed the consumer from the group).
 - **Stat tiles show the last value of the selected time range.** With a very
   wide range (for example 30 days) the sampling is coarse and a tile can show
   an old value instead of the current state.
