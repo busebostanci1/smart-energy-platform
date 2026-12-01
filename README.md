@@ -98,6 +98,10 @@ loss, and the primary key plus `ON CONFLICT DO NOTHING` absorbs the duplicate
 | Kafka stopped while `kafka_lag_exporter` was running | The exporter kept publishing its last lag value (0) while Kafka was dead: a healthy-looking lie | Fixed in v3: a separate `kafka_lag_measure_ok` gauge (1/0) and the stale series are dropped on failure. Alert `KafkaLagMeasureFailed` |
 | PostgreSQL stopped, comparing two alerts | `DbWriterLagHigh` (lag above 500 for 5 min) fired after 6 min 20 s; `DbWriterDbDown` (`db_up == 0` for 1 min) fired after about 1 min | A symptom-based alert is slow, a cause-based alert is fast. Both are kept |
 
+![Grafana dashboard during the PostgreSQL outage test](docs/grafana-postgres-outage.png)
+
+*Grafana, 20 Nov 2026, 22:30 to 23:10. While PostgreSQL was stopped (22:43 to 22:57) the consumer lag climbed to about 3100 messages and the `db_writer` rate stayed at 0. After recovery the lag dropped and the rate showed a burst while the backlog was drained.*
+
 ### Not covered yet
 
 - A systematic loss measurement during a Kafka broker restart under live traffic.
