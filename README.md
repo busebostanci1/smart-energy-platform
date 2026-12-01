@@ -249,6 +249,7 @@ on purpose or for lack of time.
   to Git.
 - **The Grafana dashboard is stored in Grafana, not in Git.** The JSON export
   has to be refreshed by hand after every change.
+- **Kafka keeps messages forever.** The `meter-data` topic has `retention.ms=-1`, so the log is never deleted and the disk would eventually fill up on a long run.
 - **Single node.** One Kafka broker and one PostgreSQL instance, no replication.
 
 ## Future Work
