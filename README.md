@@ -72,7 +72,7 @@ Two properties make the alarm service safe to restart:
 - **State is restored from the database.** On startup the last event of every
   meter is read back. A service restart in the middle of a fault does not write
   a second `START`.
-- **Writes are idempotent.** `alarms` has a unique key on
+- **Writes are idempotent.** `alarms` has a primary key on
   `(meter_id, timestamp, alarm_type)` and inserts ignore conflicts, so a message
   redelivered by Kafka (at-least-once) cannot create a duplicate alarm.
 
@@ -85,7 +85,7 @@ scenarios listed, not every possible failure.
 
 **Delivery rule:** a consumer writes to the table first and commits the Kafka
 offset second. A crash between the two can only cause a *duplicate*, never a
-loss, and the unique key plus `ON CONFLICT DO NOTHING` absorbs the duplicate
+loss, and the primary key plus `ON CONFLICT DO NOTHING` absorbs the duplicate
 (at-least-once delivery with idempotent writes).
 
 | Scenario | What happened | Result |
@@ -144,6 +144,90 @@ open-alarm tiles, because *unknown* is not the same as *zero* or *healthy*.
 To restore the dashboard on another Grafana: Dashboards, New, Import, and
 upload the JSON file.
 
+## Setup
+
+Tested on Windows 11 with every service running natively. Mosquitto,
+PostgreSQL and Grafana run as Windows services; the rest are started by hand,
+one terminal each.
+
+### Prerequisites
+
+- Python 3.14
+- Apache Kafka 4.3.1 in KRaft mode, installed in `C:\Kafka`
+  (`scripts\kafka-server-windows.properties` is the broker configuration used
+  here and `scripts\start_kafka.bat` starts it)
+- Eclipse Mosquitto 2.1.2 (MQTT broker, default port)
+- PostgreSQL 18 with a database `smart_energy` and a user `energy_app`
+- Prometheus 3.16 (in `C:\Prometheus`) and Grafana 13.1
+
+### 1. Python environment
+
+```
+python -m venv venv
+venv\Scripts\activate
+pip install -r requirements.txt
+```
+
+### 2. Database
+
+The services read the database password from the `PGPASSWORD` environment
+variable. Set it once and open a new terminal (replace the placeholder):
+
+```
+setx PGPASSWORD "<your password>"
+```
+
+Create the tables on an **empty** database, once, in this order:
+
+```
+psql -h localhost -U energy_app -d smart_energy -f sql\001_create_meter_readings.sql
+psql -h localhost -U energy_app -d smart_energy -f sql\002_create_alarms.sql
+psql -h localhost -U energy_app -d smart_energy -f sql\003_alarm_events.sql
+```
+
+Warning: `003` starts with `TRUNCATE alarms`. Never run it again on a database
+that holds alarms. The primary keys are `(meter_id, timestamp)` for readings and
+`(meter_id, timestamp, alarm_type)` for alarms; they make the writes idempotent.
+
+### 3. Kafka topic
+
+With the broker running (step 4), create the topic with three partitions. The
+broker default is one partition, so this step matters:
+
+```
+C:\Kafka\bin\windows\kafka-topics.bat --create --if-not-exists --topic meter-data --partitions 3 --replication-factor 1 --bootstrap-server localhost:9092
+```
+
+### 4. Start the services
+
+Open one terminal per line, in the project folder, with the virtual
+environment activated (except Kafka and Prometheus). Start Kafka first.
+
+| Terminal | Command |
+|---|---|
+| Kafka | `scripts\start_kafka.bat` |
+| DB Writer | `python consumers\db_writer.py` |
+| Alarm | `python consumers\alarm_service.py` |
+| Gateway | `python gateway\gateway.py` |
+| Lag exporter | `python monitoring\kafka_lag_exporter.py` |
+| Prometheus | `C:\Prometheus\prometheus.exe --config.file=monitoring\prometheus\prometheus.yml --storage.tsdb.path=C:\Prometheus\data` |
+| Simulator | `python simulator\simulator.py` |
+
+### 5. Check that it works
+
+- `http://localhost:9090/targets` should list four targets, all UP.
+- `http://localhost:3000` is Grafana. Import
+  `monitoring/grafana/smart-energy-pipeline.json` and add a Prometheus data
+  source that points to `http://localhost:9090`.
+
+### Inject a fault
+
+```
+python simulator\simulator.py --fault METER-004 low 20 600
+```
+
+This drives `METER-004` below 207 V starting 20 seconds after launch, for 600
+seconds. Watch `START`, `REMINDER` and `END` appear in the `alarms` table.
 ## Known Limitations
 
 These were found by testing or by reading the code, and are left as they are
